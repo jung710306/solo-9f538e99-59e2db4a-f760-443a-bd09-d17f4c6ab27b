@@ -55,6 +55,32 @@
 
 存活探针。
 
+### `GET /slowest`（慢请求演练排名）
+
+延迟告警后，值班员按 **UTC 整秒**窗口查询最近 10 分钟内最慢的演练请求。
+窗口为半开区间 **`[start, end)`（含起点、不含终点）**，按请求的**开始时刻**
+判定是否入窗。
+
+查询参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `start` | 窗口起点（UTC 整秒 Unix 时间戳，含起点），不得早于当前时刻 10 分钟 |
+| `end` | 窗口终点（UTC 整秒 Unix 时间戳，不含终点），不得落在未来 |
+| `detail_budget` | 每实例最多逐秒读取明细的秒数，默认且上限 60；其余秒只用汇总回答 |
+
+返回 `slowest` 中最慢的 **10 条**已完成请求，每条含实例名、请求号、开始时刻、
+实测耗时；排序为耗时降序，**耗时相同时按实例名、请求号升序**。
+
+出现下列情况时不排名（`ranked=false`），并在 `blocked_instances` 中点名样例与原因：
+
+- 该样例在窗口内仍有请求**未结束**（在途请求，给出请求号）；
+- 该样例在窗口内**发生重启**，该段记录缺失。
+
+窗口超过 60 秒逐秒预算时，超出部分由事先维护的**每秒汇总**回答；若汇总显示
+这些秒仍可能有更慢请求、前 10 名可能不完整，会在 `summary_only_note` 中说明，
+建议缩小时间范围重试。
+
 ## 样例目标的控制接口
 
 两个样例目标（`sample-a`、`sample-b`）桶边界不同：
@@ -64,10 +90,24 @@
 
 | 接口 | 作用 |
 | --- | --- |
-| `POST /inject` | body `{"duration_seconds": 0.23, "count": 1}`，注入请求耗时 |
+| `POST /drill` | body `{"wait_seconds": 1.5}`，发起一次演练：分配本进程请求号、等待指定秒数，把**实测耗时**计入直方图与演练账本 |
+| `GET /requests` | 按 `start`/`end`（UTC 整秒、`[start,end)`）返回每秒汇总，以及最多 60 秒的逐请求明细 |
+| `POST /inject` | body `{"duration_seconds": 0.23, "count": 1}`，直接注入请求耗时 |
 | `POST /restart` | 模拟进程重启：新 `run_id`、新启动时间、计数清零 |
-| `GET /state` | 查看内存中的桶计数与进程信息 |
+| `GET /state` | 查看内存中的桶计数、进程信息与演练累计统计 |
 | `GET /metrics` | Prometheus 文本格式直方图 |
+
+### 演练请求的记账规则
+
+- **请求号**在请求开始时按进程内自增分配；进程重启后从 1 重新计数。
+- 演练结束时用单调钟测量**真实耗时**（睡眠可能有抖动），并写入原 Prometheus
+  直方图的对应桶、`_count` 与 `_sum`。
+- 每台实例**每个开始秒最多保留 10 条**已完成请求明细，超限时保留最慢的 10 条
+  （耗时相同保留请求号更小者）；每秒的完成数、最小/最大耗时汇总始终保留全部。
+- 重启会轮换 `run_id` 但保留演练历史与重启时刻。**重启前开始、重启后才完成的
+  请求会被丢弃**（响应 `counted=false`），既不计入新进程直方图，也不进入排名；
+  覆盖重启时刻的窗口一律暂缓排名。
+- 明细按"最慢秒优先"选择，逐秒读取严格限制在每实例 60 秒以内，其余秒由汇总回答。
 
 ## 用 docker compose 启动
 
@@ -95,6 +135,14 @@ curl -X POST localhost:9102/inject -H 'content-type: application/json' \
 curl 'localhost:8000/check?threshold=0.5&max-wait=8'
 # 模拟进程重启
 curl -X POST localhost:9101/restart
+
+# 发起可设等待秒数的演练（返回请求号与实测耗时，自动计入直方图）
+curl -X POST localhost:9101/drill -H 'content-type: application/json' \
+  -d '{"wait_seconds":1.5}'
+
+# 按 UTC 整秒查询最近 10 分钟内 [start,end) 的最慢 10 条
+END=$(date -u +%s); START=$((END-300)); END=$((END+1))
+curl "localhost:8000/slowest?start=$START&end=$END"
 ```
 
 > 注意：核查只看“最近两次抓取之间”的增量，因此注入后要等下一次抓取
@@ -116,8 +164,12 @@ pytest -q
 
 - `tests/test_histogram.py`：解析、桶增量、上下界、双实例不同桶布局的纯函数测试；
 - `tests/test_scraper_selection.py`：新鲜窗口、1 秒间隔、跨进程/计数器回滚的样本选择；
+- `tests/test_drill_store.py`：演练账本的请求号、每秒 10 条裁剪与平局规则、重启丢弃、明细预算、保留期；
+- `tests/test_ranking.py`：UTC 窗口校验、在途/重启闸门、最慢 10 合并与平局排序、汇总完整性；
 - `tests/test_integration.py`：真实 uvicorn 进程的端到端测试，覆盖
-  proceed / halt / 不确定区间 / 零流量 / 重启恢复 / 缺实例超时 / 并发共享样本 / 统计。
+  proceed / halt / 不确定区间 / 零流量 / 重启恢复 / 缺实例超时 / 并发共享样本 / 统计；
+- `tests/test_drill_integration.py`：演练计入直方图、最慢排名与平局、在途暂缓、
+  跨窗完成、单台重启丢弃与暂缓、每秒上限、60 秒预算、窗口校验与 `/docs`。
 
 ## 配置（环境变量）
 

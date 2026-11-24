@@ -6,12 +6,27 @@ import os
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query
+import httpx
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
 from .decisions import DEFAULT_TARGET, Decision, decide
 from .histogram import combine_instances
+from .ranking import (
+    DETAIL_BUDGET,
+    QUERY_HORIZON_SECONDS,
+    TOP_N,
+    WindowError,
+    block_instances,
+    is_ranking_complete,
+    merge_ranking,
+    metrics_url_to_base,
+    validate_window,
+)
 from .scraper import ScrapeStore, store_lifespan
+
+# Separate client for on-demand drill queries (scrapes keep their own).
+_QUERY_TIMEOUT = 5.0
 
 
 def _instance_urls() -> dict[str, str]:
@@ -156,6 +171,142 @@ def create_app() -> FastAPI:
             upper_ratio=combined.upper_ratio,
             zero_traffic=combined.is_zero_traffic,
             instances=instance_payload,
+        )
+
+    class SlowestItem(BaseModel):
+        instance: str
+        request_no: int
+        started_at: float
+        duration_seconds: float
+        run_id: str
+
+    class InstanceWindow(BaseModel):
+        instance_id: str
+        run_id: str
+        process_start_time_seconds: float
+        initial_start_time_seconds: float | None = None
+        restart_events: list[float]
+        in_flight: list[dict]
+        scanned_seconds: list[int]
+        detail_budget_seconds: int
+        seconds: list[dict]
+        totals: dict
+        window: dict
+
+    class SlowestResponse(BaseModel):
+        ranked: bool
+        reason: str
+        window_start: int
+        window_end: int
+        top_n: int
+        slowest: list[SlowestItem] = []
+        blocked_instances: dict[str, str] = {}
+        instances: dict[str, InstanceWindow] = {}
+        summary_only_note: str | None = None
+        queried_at: float
+
+    @app.get("/slowest", response_model=SlowestResponse, tags=["慢请求排名"])
+    async def slowest(
+        start: int = Query(
+            ...,
+            description="窗口起点（UTC 整秒，Unix 时间戳，含起点），需在最近 10 分钟内",
+        ),
+        end: int = Query(
+            ...,
+            description="窗口终点（UTC 整秒，Unix 时间戳，不含终点）",
+        ),
+        detail_budget: int = Query(
+            DETAIL_BUDGET,
+            ge=1,
+            le=DETAIL_BUDGET,
+            description=f"每实例最多逐秒读明细的秒数（上限 {DETAIL_BUDGET}）",
+        ),
+    ) -> SlowestResponse:
+        """List the slowest completed drill requests in a UTC window.
+
+        Window membership follows each request's start time and the window is
+        half-open ``[start, end)``.  Ranking is suspended (and the offending
+        instances named) while any instance still has window requests in
+        flight or restarted inside the window.
+        """
+        try:
+            validate_window(start, end)
+        except WindowError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        payloads: dict[str, InstanceWindow] = {}
+        unreachable: dict[str, str] = {}
+        async with httpx.AsyncClient(timeout=_QUERY_TIMEOUT) as client:
+            for name, state in store.instances.items():
+                base_url = metrics_url_to_base(state.url)
+                try:
+                    response = await client.get(
+                        f"{base_url}/requests",
+                        params={
+                            "start": start,
+                            "end": end,
+                            "detail_budget": detail_budget,
+                        },
+                    )
+                    response.raise_for_status()
+                except httpx.HTTPError as exc:
+                    unreachable[name] = (
+                        f"实例 {name} 的演练记录查询失败"
+                        f"（{type(exc).__name__}: {exc}），暂缓排名"
+                    )
+                    continue
+                payloads[name] = InstanceWindow(**response.json())
+
+        if unreachable:
+            return SlowestResponse(
+                ranked=False,
+                reason="；".join(unreachable.values()),
+                window_start=start,
+                window_end=end,
+                top_n=TOP_N,
+                blocked_instances=unreachable,
+                queried_at=time.time(),
+            )
+
+        raw_payloads = {name: item.model_dump() for name, item in payloads.items()}
+        blocked = block_instances(raw_payloads, start, end)
+        if blocked:
+            return SlowestResponse(
+                ranked=False,
+                reason="；".join(blocked.values()),
+                window_start=start,
+                window_end=end,
+                top_n=TOP_N,
+                blocked_instances=blocked,
+                instances=payloads,
+                queried_at=time.time(),
+            )
+
+        ranking, truncated = merge_ranking(raw_payloads, top_n=TOP_N)
+        complete = is_ranking_complete(ranking, raw_payloads, top_n=TOP_N)
+        note = None
+        if truncated and not complete:
+            note = (
+                "窗口超过每实例 60 秒的逐秒明细预算，以下实例的部分秒数仅用汇总"
+                "回答：" + "、".join(sorted(truncated)) + "；汇总显示这些秒仍可能有"
+                "更慢请求，当前前 10 名可能不完整，请缩小时间范围后重试。"
+            )
+        elif truncated:
+            note = (
+                "窗口超过每实例 60 秒的逐秒明细预算，部分秒数由汇总回答；已核对"
+                "其最大耗时不影响前 10 名，排名完整。"
+            )
+
+        return SlowestResponse(
+            ranked=True,
+            reason="窗口内所有实例证据完整，排名按耗时降序、耗时相同按实例名和请求号升序。",
+            window_start=start,
+            window_end=end,
+            top_n=TOP_N,
+            slowest=[item.as_dict() for item in ranking],
+            instances=payloads,
+            summary_only_note=note,
+            queried_at=time.time(),
         )
 
     @app.get("/stats", tags=["核查"])
